@@ -1,4 +1,4 @@
-﻿#include "pch.h"   
+﻿#include <pch.h>
 #include <iostream>
 #include <vector>
 #include <string>
@@ -7,6 +7,17 @@
 #include <cmath>
 #include <algorithm>
 #include <limits>
+#include <memory>   
+
+enum ErrorCode {
+    OK = 0,
+    ERR_EXISTS = 1,  //контакт с таким номером уже есть
+    ERR_IN_HOLE = 2,  //контакт попадает в отверстие
+    ERR_NOT_FOUND = 3,  //контакт не найден
+    ERR_INVALID = 4,  //некорректный параметр
+    ERR_TYPE = 5,  //контакт другого типа
+    ERR_EMPTY = 6   //нет данных
+};
 
 class BoardElement {
 private:
@@ -19,8 +30,8 @@ public:
     double distanceTo(double px, double py) const {
         return std::sqrt((x_ - px) * (x_ - px) + (y_ - py) * (y_ - py));
     }
-    double distanceTo(const BoardElement& other) const {
-        return distanceTo(other.getX(), other.getY());
+    double distanceTo(const BoardElement& o) const {
+        return distanceTo(o.getX(), o.getY());
     }
 };
 
@@ -33,7 +44,7 @@ public:
     }
     virtual ~Contact() = default;
     int getNumber() const { return number_; }
-    int getLayer() const { return layer_; }
+    int getLayer()  const { return layer_; }
     virtual std::string getType() const = 0;
 };
 
@@ -45,6 +56,7 @@ public:
     DataContact(int num, int layer, double x, double y, const std::string& dev)
         : Contact(num, layer, x, y), device_name_(dev) {
     }
+
     std::string getType() const override { return "Data"; }
     const std::string& getDeviceName() const { return device_name_; }
     const std::vector<int>& getConnectedNumbers() const { return connected_numbers_; }
@@ -56,11 +68,12 @@ public:
         if (std::find(other.connected_numbers_.begin(), other.connected_numbers_.end(), getNumber()) == other.connected_numbers_.end())
             other.connected_numbers_.push_back(getNumber());
     }
-
     void disconnect(DataContact& other) {
         connected_numbers_.erase(std::remove(connected_numbers_.begin(), connected_numbers_.end(), other.getNumber()), connected_numbers_.end());
         other.connected_numbers_.erase(std::remove(other.connected_numbers_.begin(), other.connected_numbers_.end(), getNumber()), other.connected_numbers_.end());
     }
+    DataContact& operator+=(DataContact& o) { connect(o); return *this; }
+    DataContact& operator-=(DataContact& o) { disconnect(o); return *this; }
 };
 
 class PowerContact : public Contact {
@@ -68,25 +81,25 @@ private:
     double voltage_;
     std::vector<int> connected_numbers_;
 public:
-    PowerContact(int num, int layer, double x, double y, double voltage)
-        : Contact(num, layer, x, y), voltage_(voltage) {
+    PowerContact(int num, int layer, double x, double y, double v)
+        : Contact(num, layer, x, y), voltage_(v) {
     }
     std::string getType() const override { return "Power"; }
     double getVoltage() const { return voltage_; }
     const std::vector<int>& getConnectedNumbers() const { return connected_numbers_; }
-
-    void connect(PowerContact& other) {
-        if (this == &other) return;
-        if (std::find(connected_numbers_.begin(), connected_numbers_.end(), other.getNumber()) == connected_numbers_.end())
-            connected_numbers_.push_back(other.getNumber());
-        if (std::find(other.connected_numbers_.begin(), other.connected_numbers_.end(), getNumber()) == other.connected_numbers_.end())
-            other.connected_numbers_.push_back(getNumber());
+    void connect(PowerContact& o) {
+        if (this == &o) return;
+        if (std::find(connected_numbers_.begin(), connected_numbers_.end(), o.getNumber()) == connected_numbers_.end())
+            connected_numbers_.push_back(o.getNumber());
+        if (std::find(o.connected_numbers_.begin(), o.connected_numbers_.end(), getNumber()) == o.connected_numbers_.end())
+            o.connected_numbers_.push_back(getNumber());
     }
-
-    void disconnect(PowerContact& other) {
-        connected_numbers_.erase(std::remove(connected_numbers_.begin(), connected_numbers_.end(), other.getNumber()), connected_numbers_.end());
-        other.connected_numbers_.erase(std::remove(other.connected_numbers_.begin(), other.connected_numbers_.end(), getNumber()), other.connected_numbers_.end());
+    void disconnect(PowerContact& o) {
+        connected_numbers_.erase(std::remove(connected_numbers_.begin(), connected_numbers_.end(), o.getNumber()), connected_numbers_.end());
+        o.connected_numbers_.erase(std::remove(o.connected_numbers_.begin(), o.connected_numbers_.end(), getNumber()), o.connected_numbers_.end());
     }
+    PowerContact& operator+=(PowerContact& o) { connect(o); return *this; }
+    PowerContact& operator-=(PowerContact& o) { disconnect(o); return *this; }
 };
 
 class MountingHole : public BoardElement {
@@ -94,8 +107,8 @@ private:
     int number_;
     double diameter_;
 public:
-    MountingHole(int num, double x, double y, double diameter)
-        : BoardElement(x, y), number_(num), diameter_(diameter) {
+    MountingHole(int num, double x, double y, double d)
+        : BoardElement(x, y), number_(num), diameter_(d) {
     }
     int getNumber() const { return number_; }
     double getDiameter() const { return diameter_; }
@@ -107,251 +120,210 @@ public:
 class Device {
 private:
     std::string name_;
-    std::vector<DataContact*> data_contacts_;
-    std::vector<PowerContact*> power_contacts_;
+    std::vector<std::weak_ptr<DataContact>>  data_contacts_;
+    std::vector<std::weak_ptr<PowerContact>> power_contacts_;
 public:
     Device() = default;
-    explicit Device(const std::string& name) : name_(name) {}
+    explicit Device(const std::string& n) : name_(n) {}
     const std::string& getName() const { return name_; }
-    void addDataContact(DataContact* c) { if (c) data_contacts_.push_back(c); }
-    void addPowerContact(PowerContact* c) { if (c) power_contacts_.push_back(c); }
-    const std::vector<DataContact*>& getDataContacts() const { return data_contacts_; }
-    const std::vector<PowerContact*>& getPowerContacts() const { return power_contacts_; }
+
+    void addDataContact(std::shared_ptr<DataContact> c) {
+        if (c) data_contacts_.push_back(c);
+    }
+    void addPowerContact(std::shared_ptr<PowerContact> c) {
+        if (c) power_contacts_.push_back(c);
+    }
+
     std::set<double> getVoltages() const {
         std::set<double> vols;
-        for (const auto* pc : power_contacts_) vols.insert(pc->getVoltage());
+        for (const auto& wp : power_contacts_) {
+            if (auto sp = wp.lock()) vols.insert(sp->getVoltage());
+        }
         return vols;
     }
 };
 
-
 class Board {
 private:
-    std::map<int, Contact*> all_contacts_;
+    std::map<int, std::shared_ptr<Contact>> all_contacts_;
     std::vector<MountingHole> holes_;
     std::map<std::string, Device> devices_;
 
-    void dfs(const std::string& name, std::set<std::string>& visited, std::set<std::string>& component) const {
-        visited.insert(name);
-        component.insert(name);
+    std::string last_error_;
+
+    void setError(ErrorCode code, const std::string& msg) {
+        last_error_ = "[" + std::to_string(code) + "] " + msg;
+    }
+    void clearError() { last_error_.clear(); }
+
+    void dfs(const std::string& name, std::set<std::string>& visited, std::set<std::string>& comp) const {
+        visited.insert(name); comp.insert(name);
         const Device& dev = devices_.at(name);
-        for (const DataContact* dc : dev.getDataContacts()) {
-            for (int conn_num : dc->getConnectedNumbers()) {
-                for (const auto& pair : devices_) {
-                    if (pair.first == name) continue;
-                    if (visited.count(pair.first)) continue;
-                    for (const DataContact* other : pair.second.getDataContacts()) {
-                        if (other->getNumber() == conn_num) {
-                            dfs(pair.first, visited, component);
-                            break;
-                        }
+        for (const auto& wp : dev.getDataContactsWeak()) {
+            auto dc = wp.lock(); if (!dc) continue;
+            for (int cn : dc->getConnectedNumbers()) {
+                for (const auto& p : devices_) {
+                    if (p.first == name || visited.count(p.first)) continue;
+                    for (const auto& wp2 : p.second.getDataContactsWeak()) {
+                        auto o = wp2.lock();
+                        if (o && o->getNumber() == cn) { dfs(p.first, visited, comp); break; }
                     }
                 }
             }
         }
     }
-
     bool isInsideAnyHole(double x, double y) const {
-        for (const auto& hole : holes_) {
-            if (hole.isInside(x, y)) return true;
-        }
+        for (const auto& h : holes_) if (h.isInside(x, y)) return true;
         return false;
     }
 
 public:
     Board() = default;
-    ~Board() {
-        for (auto& p : all_contacts_) delete p.second;
-    }
-
     Board(const Board&) = delete;
     Board& operator=(const Board&) = delete;
 
-    bool addDataContact(int num, int layer, double x, double y, const std::string& dev) {
-        if (all_contacts_.count(num)) return false;
-        if (isInsideAnyHole(x, y)) return false;
-        DataContact* c = new DataContact(num, layer, x, y, dev);
+    const std::vector<std::weak_ptr<DataContact>>& getDataContactsWeak() const {
+        static std::vector<std::weak_ptr<DataContact>> empty; return empty;
+    }
+
+    int addDataContact(int num, int layer, double x, double y, const std::string& dev) {
+        clearError();
+        if (num < 0) { setError(ERR_INVALID, "Negative contact number"); return ERR_INVALID; }
+        if (all_contacts_.count(num)) {
+            setError(ERR_EXISTS, "Data contact #" + std::to_string(num) + " already exists");
+            return ERR_EXISTS;
+        }
+        if (isInsideAnyHole(x, y)) {
+            setError(ERR_IN_HOLE, "Contact #" + std::to_string(num) + " is inside a mounting hole");
+            return ERR_IN_HOLE;
+        }
+        auto c = std::make_shared<DataContact>(num, layer, x, y, dev);
         all_contacts_[num] = c;
         if (devices_.find(dev) == devices_.end())
             devices_.insert(std::make_pair(dev, Device(dev)));
         devices_.at(dev).addDataContact(c);
-        return true;
+        return OK;
     }
 
-    bool addPowerContact(int num, int layer, double x, double y, double voltage) {
-        if (all_contacts_.count(num)) return false;
-        if (isInsideAnyHole(x, y)) return false;
-        PowerContact* c = new PowerContact(num, layer, x, y, voltage);
+    int addPowerContact(int num, int layer, double x, double y, double voltage) {
+        clearError();
+        if (voltage <= 0) { setError(ERR_INVALID, "Voltage must be positive"); return ERR_INVALID; }
+        if (all_contacts_.count(num)) {
+            setError(ERR_EXISTS, "Power contact #" + std::to_string(num) + " already exists");
+            return ERR_EXISTS;
+        }
+        if (isInsideAnyHole(x, y)) {
+            setError(ERR_IN_HOLE, "Power contact #" + std::to_string(num) + " is inside a hole");
+            return ERR_IN_HOLE;
+        }
+        auto c = std::make_shared<PowerContact>(num, layer, x, y, voltage);
         all_contacts_[num] = c;
-        return true;
+        return OK;
     }
 
-    bool addMountingHole(int num, double x, double y, double diameter) {
-        if (diameter <= 0) return false;
+    int addMountingHole(int num, double x, double y, double diameter) {
+        clearError();
+        if (diameter <= 0) { setError(ERR_INVALID, "Diameter must be positive"); return ERR_INVALID; }
         holes_.emplace_back(num, x, y, diameter);
-        return true;
+        return OK;
     }
 
-    DataContact* findDataContactByNumber(int num) {
-        auto it = all_contacts_.find(num);
-        if (it == all_contacts_.end()) return nullptr;
-        return dynamic_cast<DataContact*>(it->second);
+    int connectDataContacts(int n1, int n2) {
+        clearError();
+        auto it1 = all_contacts_.find(n1), it2 = all_contacts_.find(n2);
+        if (it1 == all_contacts_.end() || it2 == all_contacts_.end()) {
+            setError(ERR_NOT_FOUND, "One of contacts not found"); return ERR_NOT_FOUND;
+        }
+        auto d1 = std::dynamic_pointer_cast<DataContact>(it1->second);
+        auto d2 = std::dynamic_pointer_cast<DataContact>(it2->second);
+        if (!d1 || !d2) {
+            setError(ERR_TYPE, "Can connect only Data contacts"); return ERR_TYPE;
+        }
+        *d1 += *d2;
+        return OK;
     }
-
-    PowerContact* findPowerContactByNumber(int num) {
-        auto it = all_contacts_.find(num);
-        if (it == all_contacts_.end()) return nullptr;
-        return dynamic_cast<PowerContact*>(it->second);
+    int disconnectDataContacts(int n1, int n2) {
+        clearError();
+        auto it1 = all_contacts_.find(n1), it2 = all_contacts_.find(n2);
+        if (it1 == all_contacts_.end() || it2 == all_contacts_.end()) {
+            setError(ERR_NOT_FOUND, "One of contacts not found"); return ERR_NOT_FOUND;
+        }
+        auto d1 = std::dynamic_pointer_cast<DataContact>(it1->second);
+        auto d2 = std::dynamic_pointer_cast<DataContact>(it2->second);
+        if (!d1 || !d2) { setError(ERR_TYPE, "Wrong type"); return ERR_TYPE; }
+        *d1 -= *d2;
+        return OK;
     }
 
     int findNearestDataContact(double x, double y) const {
         if (all_contacts_.empty()) return -1;
-        DataContact* nearest = nullptr;
-        double min_dist = std::numeric_limits<double>::infinity();
-        for (const auto& pair : all_contacts_) {
-            if (DataContact* dc = dynamic_cast<DataContact*>(pair.second)) {
+        int best = -1; double md = std::numeric_limits<double>::infinity();
+        for (const auto& p : all_contacts_) {
+            if (auto dc = std::dynamic_pointer_cast<DataContact>(p.second)) {
                 double d = dc->distanceTo(x, y);
-                if (d < min_dist) { min_dist = d; nearest = dc; }
+                if (d < md) { md = d; best = dc->getNumber(); }
             }
         }
-        return nearest ? nearest->getNumber() : -1;
+        return best;
     }
-
     double findMinDistance() const {
-        if (all_contacts_.size() < 2) return 0.0;
-        double min_dist = std::numeric_limits<double>::infinity();
-        auto it1 = all_contacts_.begin();
-        while (it1 != all_contacts_.end()) {
-            auto it2 = std::next(it1);
-            while (it2 != all_contacts_.end()) {
-                double d = it1->second->distanceTo(*it2->second);
-                if (d < min_dist) min_dist = d;
-                ++it2;
+        std::vector<std::shared_ptr<Contact>> v;
+        for (const auto& p : all_contacts_) v.push_back(p.second);
+        if (v.size() < 2) return 0.0;
+        double md = std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < v.size(); ++i)
+            for (size_t j = i + 1; j < v.size(); ++j) {
+                double d = v[i]->distanceTo(*v[j]);
+                if (d < md) md = d;
             }
-            ++it1;
-        }
-        return min_dist;
+        return md;
     }
 
-    std::vector<std::set<std::string>> findDisconnectedSets() const {
-        std::set<std::string> visited;
-        std::vector<std::set<std::string>> result;
-        for (const auto& pair : devices_) {
-            if (visited.find(pair.first) == visited.end()) {
-                std::set<std::string> component;
-                dfs(pair.first, visited, component);
-                result.push_back(component);
-            }
-        }
-        return result;
+    int getContactsCount() const { return (int)all_contacts_.size(); }
+    int getHolesCount() const { return (int)holes_.size(); }
+    int getContactCoords(int num, double* x, double* y) const {
+        auto it = all_contacts_.find(num);
+        if (it == all_contacts_.end()) return 0;
+        *x = it->second->getX(); *y = it->second->getY(); return 1;
     }
-
-    bool connectDataContacts(int num1, int num2) {
-        DataContact* c1 = findDataContactByNumber(num1);
-        DataContact* c2 = findDataContactByNumber(num2);
-        if (!c1 || !c2) return false;
-        c1->connect(*c2);
-        return true;
-    }
-
-    bool disconnectDataContacts(int num1, int num2) {
-        DataContact* c1 = findDataContactByNumber(num1);
-        DataContact* c2 = findDataContactByNumber(num2);
-        if (!c1 || !c2) return false;
-        c1->disconnect(*c2);
-        return true;
-    }
-
-    const std::map<int, Contact*>& getAllContacts() const { return all_contacts_; }
-    const std::vector<MountingHole>& getHoles() const { return holes_; }
-    const std::map<std::string, Device>& getDevices() const { return devices_; }
+    const std::string& getLastErrorMessage() const { return last_error_; }
 };
 
-
 extern "C" {
+    __declspec(dllexport) void* board_create() { return new Board(); }
+    __declspec(dllexport) void board_destroy(void* b) { delete static_cast<Board*>(b); }
 
-    __declspec(dllexport) void* board_create() {
-        return new Board();
+    __declspec(dllexport) int board_add_data_contact(void* b, int n, int l, double x, double y, const char* d) {
+        return static_cast<Board*>(b)->addDataContact(n, l, x, y, std::string(d));
     }
-
-    __declspec(dllexport) void board_destroy(void* board_ptr) {
-        delete static_cast<Board*>(board_ptr);
+    __declspec(dllexport) int board_add_power_contact(void* b, int n, int l, double x, double y, double v) {
+        return static_cast<Board*>(b)->addPowerContact(n, l, x, y, v);
     }
-
-    __declspec(dllexport) int board_add_data_contact(void* board_ptr, int num, int layer, double x, double y, const char* dev) {
-        return static_cast<Board*>(board_ptr)->addDataContact(num, layer, x, y, std::string(dev)) ? 1 : 0;
+    __declspec(dllexport) int board_add_mounting_hole(void* b, int n, double x, double y, double d) {
+        return static_cast<Board*>(b)->addMountingHole(n, x, y, d);
     }
-
-    __declspec(dllexport) int board_add_power_contact(void* board_ptr, int num, int layer, double x, double y, double voltage) {
-        return static_cast<Board*>(board_ptr)->addPowerContact(num, layer, x, y, voltage) ? 1 : 0;
+    __declspec(dllexport) int board_connect(void* b, int n1, int n2) {
+        return static_cast<Board*>(b)->connectDataContacts(n1, n2);
     }
-
-    __declspec(dllexport) int board_add_mounting_hole(void* board_ptr, int num, double x, double y, double diameter) {
-        return static_cast<Board*>(board_ptr)->addMountingHole(num, x, y, diameter) ? 1 : 0;
+    __declspec(dllexport) int board_disconnect(void* b, int n1, int n2) {
+        return static_cast<Board*>(b)->disconnectDataContacts(n1, n2);
     }
-
- 
-    __declspec(dllexport) int board_find_nearest(void* board_ptr, double x, double y) {
-        return static_cast<Board*>(board_ptr)->findNearestDataContact(x, y);
+    __declspec(dllexport) int board_find_nearest(void* b, double x, double y) {
+        return static_cast<Board*>(b)->findNearestDataContact(x, y);
     }
-
-    __declspec(dllexport) double board_find_min_distance(void* board_ptr) {
-        return static_cast<Board*>(board_ptr)->findMinDistance();
+    __declspec(dllexport) double board_find_min_distance(void* b) {
+        return static_cast<Board*>(b)->findMinDistance();
     }
-
-  
-    __declspec(dllexport) int board_connect_contacts(void* board_ptr, int num1, int num2) {
-        return static_cast<Board*>(board_ptr)->connectDataContacts(num1, num2) ? 1 : 0;
+    __declspec(dllexport) int board_get_contacts_count(void* b) {
+        return static_cast<Board*>(b)->getContactsCount();
     }
-
-    __declspec(dllexport) int board_disconnect_contacts(void* board_ptr, int num1, int num2) {
-        return static_cast<Board*>(board_ptr)->disconnectDataContacts(num1, num2) ? 1 : 0;
+    __declspec(dllexport) int board_get_holes_count(void* b) {
+        return static_cast<Board*>(b)->getHolesCount();
     }
-
-
-    __declspec(dllexport) const char* board_get_contact_info(void* board_ptr, int num) {
-        Board* board = static_cast<Board*>(board_ptr);
-        DataContact* dc = board->findDataContactByNumber(num);
-        if (dc) {
-            static std::string info;
-            info = "DataContact #" + std::to_string(dc->getNumber()) +
-                " layer=" + std::to_string(dc->getLayer()) +
-                " (" + std::to_string(dc->getX()) + ", " + std::to_string(dc->getY()) + ")" +
-                " device=" + dc->getDeviceName();
-            return info.c_str();
-        }
-        return nullptr;
+    __declspec(dllexport) int board_get_contact_coords(void* b, int n, double* x, double* y) {
+        return static_cast<Board*>(b)->getContactCoords(n, x, y);
     }
-
-    __declspec(dllexport) int board_get_contact_coords(void* board_ptr, int num, double* x, double* y) {
-        Board* board = static_cast<Board*>(board_ptr);
-        DataContact* dc = board->findDataContactByNumber(num);
-        if (dc) {
-            *x = dc->getX();
-            *y = dc->getY();
-            return 1;
-        }
-        return 0;
-    }
-
-    __declspec(dllexport) int board_get_data_contacts_count(void* board_ptr) {
-        int count = 0;
-        for (const auto& p : static_cast<Board*>(board_ptr)->getAllContacts()) {
-            if (dynamic_cast<DataContact*>(p.second)) count++;
-        }
-        return count;
-    }
-
-    __declspec(dllexport) int board_get_power_contacts_count(void* board_ptr) {
-        int count = 0;
-        for (const auto& p : static_cast<Board*>(board_ptr)->getAllContacts()) {
-            if (dynamic_cast<PowerContact*>(p.second)) count++;
-        }
-        return count;
-    }
-
-    __declspec(dllexport) int board_get_holes_count(void* board_ptr) {
-        return static_cast<Board*>(board_ptr)->getHoles().size();
+    __declspec(dllexport) const char* board_get_last_error(void* b) {
+        return static_cast<Board*>(b)->getLastErrorMessage().c_str();
     }
 }
-
